@@ -40,7 +40,7 @@ INITIAL_RETRY_BACKOFF = 1
 MAX_RETRY_BACKOFF = 30
 
 PROCESS_POOL_WORKERS = 4
-BUFFER_MAX_SIZE = 5000
+BUFFER_MAX_SIZE = 10000
 
 CONSUMER_POLL_TIMEOUT_MS = 1000
 CONSUMER_MAX_POLL_RECORDS = 5000
@@ -49,16 +49,8 @@ FAILED_DECODE_FILE = "failed_decode_messages.jsonl"
 FAILED_DECODE_BATCH_SIZE = 100
 FAILED_DECODE_FLUSH_INTERVAL = 1.0
 
-PRODUCER_LINGER_MS = 50
-PRODUCER_MAX_BATCH_SIZE = 131072
-PRODUCER_MAX_REQUEST_SIZE = 10485760
-PRODUCER_REQUEST_TIMEOUT_MS = 30000
-PRODUCER_RETRY_BACKOFF_MS = 1000
-PRODUCER_METADATA_MAX_AGE_MS = 300000
-PRODUCER_CONNECTIONS_MAX_IDLE_MS = 540000
-PRODUCER_ENABLE_IDEMPOTENCE = False
-PRODUCER_ACKS = 1
-PRODUCER_BATCH_COUNT = 100
+PRODUCER_LINGER_MS = 40
+PRODUCER_MAX_BATCH_SIZE = 65536
 
 PRODUCER_RETRY_MAX_ATTEMPTS = 4
 PRODUCER_RETRY_DELAY = 1
@@ -385,20 +377,17 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
 async def kafka_producer_worker(memory_buffer,retry_queue,kafka_failure_event,commit_queue,):
     logger.info("Kafka Producer Worker started")
     producer = None
-    unhandled_items = []
+    current_item = None
     try:
         producer = AIOKafkaProducer(
             bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
             client_id=PRODUCER_ID,
-            acks=PRODUCER_ACKS,
-            enable_idempotence=PRODUCER_ENABLE_IDEMPOTENCE,
+            acks="all",
+            enable_idempotence=True,
             linger_ms=PRODUCER_LINGER_MS,
             max_batch_size=PRODUCER_MAX_BATCH_SIZE,
-            max_request_size=PRODUCER_MAX_REQUEST_SIZE,
-            request_timeout_ms=PRODUCER_REQUEST_TIMEOUT_MS,
-            retry_backoff_ms=PRODUCER_RETRY_BACKOFF_MS,
-            metadata_max_age_ms=PRODUCER_METADATA_MAX_AGE_MS,
-            connections_max_idle_ms=PRODUCER_CONNECTIONS_MAX_IDLE_MS,
+            request_timeout_ms=30000,
+            retry_backoff_ms=500,
             **KAFKA_SECURITY_CONFIG,
         )
         await producer.start()
@@ -408,146 +397,56 @@ async def kafka_producer_worker(memory_buffer,retry_queue,kafka_failure_event,co
             OUTPUT_TOPIC,
         )
         while True:
-            unhandled_items = [await memory_buffer.get()]
-            while len(unhandled_items) < PRODUCER_BATCH_COUNT:
-                try:
-                    unhandled_items.append(memory_buffer.get_nowait())
-                except asyncio.QueueEmpty:
-                    break
-
-            pending = []
-            while unhandled_items:
-                item = unhandled_items[0]
-                try:
-                    message_bytes = json.dumps(item["decoded_data"]).encode("utf-8")
-                    future = await producer.send(OUTPUT_TOPIC, message_bytes)
-                    pending.append((item, future))
-                    unhandled_items.pop(0)
-                except MessageSizeTooLargeError as error:
-                    logger.error(
-                        "Message too large | partition=%s | offset=%s | error=%s",
-                        item.get("partition"),
-                        item.get("offset"),
-                        error,
-                    )
-                    unhandled_items.pop(0)
-                    memory_buffer.task_done()
-                except KAFKA_CONNECTION_ERRORS as error:
-                    logger.error(
-                        "Producer Kafka connection failure | error=%s",
-                        error,
-                    )
-                    kafka_failure_event.set()
-                    for remaining_item in unhandled_items:
-                        await retry_queue.put({
-                            "message": remaining_item,
-                            "error": str(error),
-                            "error_type": "kafka_connection",
-                            "retry_count": 0,
-                        })
-                        memory_buffer.task_done()
-                    unhandled_items.clear()
-                    if pending:
-                        results = await asyncio.gather(
-                            *(future for _, future in pending),
-                            return_exceptions=True,
-                        )
-                        for sent_item, result in zip((p[0] for p in pending), results):
-                            if isinstance(result, Exception):
-                                await retry_queue.put({
-                                    "message": sent_item,
-                                    "error": str(result),
-                                    "error_type": "kafka_connection",
-                                    "retry_count": 0,
-                                })
-                            else:
-                                await commit_queue.put((
-                                    sent_item["topic"],
-                                    sent_item["partition"],
-                                    sent_item["offset"],
-                                ))
-                            memory_buffer.task_done()
-                    raise
-
-            if not pending:
-                continue
-
-            results = await asyncio.gather(
-                *(future for _, future in pending),
-                return_exceptions=True,
-            )
-
-            connection_error = None
-            produced_count = 0
-            last_metadata = None
-            for (item, _), result in zip(pending, results):
-                if isinstance(result, MessageSizeTooLargeError):
-                    logger.error(
-                        "Message too large | partition=%s | offset=%s | error=%s",
-                        item.get("partition"),
-                        item.get("offset"),
-                        result,
-                    )
-                elif isinstance(result, KAFKA_CONNECTION_ERRORS):
-                    connection_error = result
-                    kafka_failure_event.set()
-                    await retry_queue.put({
-                        "message": item,
-                        "error": str(result),
-                        "error_type": "kafka_connection",
-                        "retry_count": 0,
-                    })
-                elif isinstance(result, Exception):
-                    logger.error(
-                        "Message send failed | partition=%s | offset=%s | error=%s",
-                        item.get("partition"),
-                        item.get("offset"),
-                        result,
-                    )
-                    await retry_queue.put({
-                        "message": item,
-                        "error": str(result),
-                        "error_type": "producer_error",
-                        "retry_count": 0,
-                    })
-                else:
-                    await commit_queue.put((
-                        item["topic"],
-                        item["partition"],
-                        item["offset"],
-                    ))
-                    produced_count += 1
-                    last_metadata = result
-                memory_buffer.task_done()
-
-            if produced_count > 0 and last_metadata is not None:
+            current_item = await memory_buffer.get()
+            try:
+                message_bytes = json.dumps(current_item["decoded_data"]).encode("utf-8")
+                metadata = await producer.send_and_wait(OUTPUT_TOPIC,message_bytes,)
+                await commit_queue.put((current_item["topic"],current_item["partition"],current_item["offset"],))
                 logger.info(
-                    "Batch produced | count=%s | topic=%s | partition=%s | last_offset=%s",
-                    produced_count,
-                    last_metadata.topic,
-                    last_metadata.partition,
-                    last_metadata.offset,
+                    "Message produced | topic=%s | partition=%s | offset=%s",
+                    metadata.topic,
+                    metadata.partition,
+                    metadata.offset,
                 )
-
-            if connection_error is not None:
+                memory_buffer.task_done()
+                current_item = None
+            except MessageSizeTooLargeError as error:
+                logger.error(
+                    "Message too large | partition=%s | offset=%s | error=%s",
+                    current_item.get("partition"),
+                    current_item.get("offset"),
+                    error,
+                )
+                memory_buffer.task_done()
+                current_item = None
+            except KAFKA_CONNECTION_ERRORS as error:
                 logger.error(
                     "Producer Kafka connection failure | error=%s",
-                    connection_error,
+                    error,
                 )
-                raise connection_error
-
+                kafka_failure_event.set()
+                await retry_queue.put({
+                    "message": current_item,
+                    "error": str(error),
+                    "error_type": "kafka_connection",
+                    "retry_count": 0,
+                })
+                memory_buffer.task_done()
+                current_item = None
+                raise
     except asyncio.CancelledError:
         logger.info("Kafka Producer Worker cancellation requested")
 
-        for item in unhandled_items:
+        if current_item is not None:
             await retry_queue.put({
-                "message": item,
+                "message": current_item,
                 "error": "Producer shutdown",
                 "error_type": "shutdown",
                 "retry_count": 0,
             })
+
             memory_buffer.task_done()
-        unhandled_items.clear()
+            current_item = None
 
         raise
     except Exception as error:
@@ -573,15 +472,12 @@ async def kafka_retry_worker(retry_queue, commit_queue):
     producer = AIOKafkaProducer(
         bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
         client_id="perf3gpp-retry-producer",
-        acks=PRODUCER_ACKS,
-        enable_idempotence=PRODUCER_ENABLE_IDEMPOTENCE,
+        acks="all",
+        enable_idempotence=True,
         linger_ms=PRODUCER_LINGER_MS,
         max_batch_size=PRODUCER_MAX_BATCH_SIZE,
-        max_request_size=PRODUCER_MAX_REQUEST_SIZE,
-        request_timeout_ms=PRODUCER_REQUEST_TIMEOUT_MS,
-        retry_backoff_ms=PRODUCER_RETRY_BACKOFF_MS,
-        metadata_max_age_ms=PRODUCER_METADATA_MAX_AGE_MS,
-        connections_max_idle_ms=PRODUCER_CONNECTIONS_MAX_IDLE_MS,
+        request_timeout_ms=30000,
+        retry_backoff_ms=500,
         **KAFKA_SECURITY_CONFIG,
     )
 
