@@ -67,6 +67,13 @@ services:
     volumes:
       - kafka-data:/bitnami/kafka
     restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD-SHELL", "bash -ec 'echo > /dev/tcp/127.0.0.1/9092'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
     networks:
       - hv-ves-net
 
@@ -140,10 +147,16 @@ services:
       KAFKA_PASSWORD: admin_secret
 
       INFLUX_URL: http://influxdb:8086
+      INFLUX_TOKEN: "ym6sR-YQo8w1uGkNiAHAPbyMAlud5-4exgNBbRmmHoKIeonJQEphHqfrihqc-9QvX7LgTQXOckelop47B1Rx7A=="
+      INFLUX_ORG: "org"
+      INFLUX_BUCKET: "streaming_pm_bucket"
 
       PYTHONUNBUFFERED: "1"
     depends_on:
-      - influxdb
+      message-router-kafka-0:
+        condition: service_healthy
+      influxdb:
+        condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -156,19 +169,19 @@ services:
     container_name: influxdb
 
     ports:
-      - "8086:8086"
+      - "8087:8086"
 
     environment:
       DOCKER_INFLUXDB_INIT_MODE: setup
-      DOCKER_INFLUXDB_INIT_USERNAME: "saikiran45"
-      DOCKER_INFLUXDB_INIT_PASSWORD: "sai@2426"
+      DOCKER_INFLUXDB_INIT_USERNAME: "SMO"
+      DOCKER_INFLUXDB_INIT_PASSWORD: "W!$$ig2026"
       DOCKER_INFLUXDB_INIT_ORG: "org"
-      DOCKER_INFLUXDB_INIT_BUCKET: "bucket"
+      DOCKER_INFLUXDB_INIT_BUCKET: "streaming_pm_bucket"
       DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: "RUVu5qHGRw9EuTl61-7eIhryXa6A31DzH0y7NGii9HrIBdLbv29h3pjzj14z6gPlT_u9qNFGI1ZtioIEpaqgPw=="
 
     volumes:
-      - ./influxdb2-config:/etc/influxdb2
-      - ./influxdb2-data:/var/lib/influxdb2
+      - ../../writer/influxdb2-config:/etc/influxdb2
+      - ../../writer/influxdb2-data:/var/lib/influxdb2
 
     restart: unless-stopped
     networks:
