@@ -5,7 +5,6 @@ import logging
 import os
 import time
 import uuid
-
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,11 +21,9 @@ logger = logging.getLogger("hv-ves")
 class RedisPersistenceError(Exception):
     """Raised when a required Redis persistence operation fails."""
 
-
 # ---------------------------------------------------------------------------
 # Stream request models
 # ---------------------------------------------------------------------------
-
 class StreamInfoRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
     stream_id: str = Field(..., alias="streamId", min_length=1)
@@ -142,7 +139,6 @@ class StreamInfo:
     vs_data_container: Dict[str, Any] = field(default_factory=dict)
     last_activity: float = field(default_factory=time.time)
 
-
 @dataclass
 class ConnectionInfo:
     connection_id: str
@@ -186,13 +182,12 @@ kafka_sasl_mechanism = os.getenv(
     "PLAIN",
 )
 kafka_producer: Optional[AIOKafkaProducer] = None
-kafka_start_lock = asyncio.Lock()
+kafka_lock = asyncio.Lock()
 
 # ---------------------------------------------------------------------------
 # Redis client manager
 # ---------------------------------------------------------------------------
 class ClientInfo:
-
     def __init__(self):
         self.redis: Optional[Redis] = None
         self.redis_sync_task: Optional[asyncio.Task] = None
@@ -204,8 +199,12 @@ class ClientInfo:
     def _redis_key(self, connection_id: str) -> str:
         return f"{REDIS_KEY_PREFIX}{connection_id}"
 
+    # -----------------------------------------------------------------------
+    # Redis connection
+    # -----------------------------------------------------------------------
     async def init_redis(self) -> bool:
         async with self.redis_init_lock:
+
             if self.redis is not None:
                 return True
             candidate = Redis(
@@ -266,20 +265,16 @@ class ClientInfo:
             except Exception:
                 logger.warning("Redis health check failed")
                 await self.close_redis()
+
         return {
             "connected": connected,
             "db": REDIS_DB,
         }
 
-    # -----------------------------------------------------------------------
-    # Connection serialization
-    # -----------------------------------------------------------------------
-
     def _connection_to_dict(
         self,
         connection: ConnectionInfo,
     ) -> dict:
-
         return {
             "connection_id": connection.connection_id,
             "producer_id": connection.producer_id,
@@ -301,6 +296,7 @@ class ClientInfo:
         }
 
     def _dict_to_connection(self, data: dict) -> ConnectionInfo:
+
         connection = ConnectionInfo(
             connection_id=data["connection_id"],
             producer_id=data.get("producer_id", ""),
@@ -342,7 +338,6 @@ class ClientInfo:
         self,
         connection: ConnectionInfo,
     ) -> bool:
-
         try:
             payload = json.dumps(
                 self._connection_to_dict(connection),
@@ -354,10 +349,8 @@ class ClientInfo:
                 connection.connection_id,
             )
             return False
-
         if not await self.init_redis():
             return False
-
         try:
             key = self._redis_key(connection.connection_id)
 
@@ -371,7 +364,6 @@ class ClientInfo:
             else:
                 await self.redis.set(key, payload)
                 ttl_label = "NEVER"
-
             logger.info(
                 "REDIS_WRITE_OK key=%s db=%s ttl=%s bytes=%s",
                 key,
@@ -392,7 +384,6 @@ class ClientInfo:
         self,
         connection_id: str,
     ) -> tuple[bool, Optional[ConnectionInfo]]:
-
         if not await self.init_redis():
             return False, None
         try:
@@ -414,6 +405,7 @@ class ClientInfo:
         self,
         connection_id: str,
     ) -> bool:
+
         if not await self.init_redis():
             return False
         try:
@@ -492,6 +484,7 @@ class ClientInfo:
         )
         if connection is not None:
             self.connection_cache[connection_id] = connection
+
             logger.info(
                 "[CONNECTION] Metadata loaded from Redis "
                 "| ConnectionID=%s | Streams=%s",
@@ -517,11 +510,15 @@ class ClientInfo:
         self,
         connection_id: str,
     ) -> Optional[ConnectionInfo]:
+
         _redis_available, connection = (
             await self.get_connection_lookup(connection_id)
         )
         return connection
 
+    # -----------------------------------------------------------------------
+    # Redis synchronization
+    # -----------------------------------------------------------------------
     async def sync_pending_to_redis(self):
         if not self.pending_upserts and not self.pending_deletes:
             return
@@ -544,7 +541,6 @@ class ClientInfo:
 
                 if self.pending_upserts.get(connection_id) is connection:
                     self.pending_upserts.pop(connection_id, None)
-
                 logger.info(
                     "Pending Redis update synchronized "
                     "| ConnectionID=%s",
@@ -663,6 +659,7 @@ class ClientInfo:
                 await self.close_redis()
 
     async def recover_kafka_queue(self):
+
         if not await self.init_redis():
             return
         try:
@@ -671,6 +668,7 @@ class ClientInfo:
                     KAFKA_PROCESSING_QUEUE_KEY,
                     KAFKA_PENDING_QUEUE_KEY,
                 )
+
                 if record is None:
                     break
             logger.info("Recovered unacknowledged Kafka queue records")
@@ -698,6 +696,7 @@ class ClientInfo:
                 for key in keys:
                     try:
                         raw = await self.redis.get(key)
+
                         if not raw:
                             continue
                         connection = self._dict_to_connection(
@@ -738,6 +737,9 @@ class ClientInfo:
             await self.close_redis()
             return count
 
+    # -----------------------------------------------------------------------
+    # Connection lifecycle
+    # -----------------------------------------------------------------------
     async def create_connection(
         self,
         stream_type: str,
@@ -766,7 +768,7 @@ class ClientInfo:
         connection.streams[stream_id] = stream
         await self.save_connection(connection)
         return connection
-
+    
     async def add_stream(
         self,
         connection_id: str,
@@ -816,18 +818,22 @@ class ClientInfo:
         self,
         connection_id: str,
         stream_id: Optional[str] = None,
-    ) -> bool:      
+    ) -> bool:
         connection = self.connection_cache.get(connection_id)
         if connection is None:
             connection = await self.get_connection(connection_id)
         if connection is None:
+            logger.warning(
+                "[ACTIVITY][CONNECTION_NOT_FOUND] ConnectionID=%s",
+                connection_id,
+            )
             return False
         now = time.time()
         connection.last_activity = now
         if stream_id:
             stream = connection.streams.get(stream_id)
             if stream is not None:
-                stream.last_activity = now      
+                stream.last_activity = now
         if connection_id in self.pending_upserts:
             self.pending_upserts[connection_id] = connection
         if CONNECTION_TTL > 0 and self.redis is not None:
@@ -837,11 +843,10 @@ class ClientInfo:
                     CONNECTION_TTL,
                 )
             except Exception:
-                logger.warning(
+                logger.exception(
                     "[REDIS][ACTIVITY_TTL_REFRESH_FAILED] "
                     "ConnectionID=%s",
                     connection_id,
-                    exc_info=True,
                 )
                 await self.close_redis()
         return True
@@ -856,6 +861,7 @@ class ClientInfo:
             return False
         if stream_id not in connection.streams:
             return False
+
         if connection.default_stream_id == stream_id:
             return False
         del connection.streams[stream_id]
@@ -867,10 +873,12 @@ class ClientInfo:
         self,
         connection_id: str,
     ) -> bool:
+
         connection = await self.get_connection(connection_id)
         if connection is None:
             return False
         self.connection_cache.pop(connection_id, None)
+
         if not await self._redis_delete(connection_id):
             self._store_pending_delete(connection_id)
         else:
@@ -888,10 +896,8 @@ class ClientInfo:
 # ---------------------------------------------------------------------------
 # API response helpers
 # ---------------------------------------------------------------------------
-
 def validate_stream_request(request: StreamInfoRequest) -> str:
     return request.stream_type
-
 def connection_response(connection: ConnectionInfo) -> dict:
     return {
         "connection_id": connection.connection_id,
@@ -932,7 +938,6 @@ STATUS_SWITCH_PROTOCOL = 101
 def allocate_connection_id() -> str:
     return uuid.uuid4().hex[:15]
 
-
 def validate_data(data: dict) -> bool:
     try:
         if not isinstance(data, dict):
@@ -952,7 +957,6 @@ def validate_data(data: dict) -> bool:
         serialization = str(
             stream_info.get("SerializationFormat", "GPB")
         ).strip().upper()
-
         if stream_type not in {
             "PERFORMANCE",
             "PERF3GPP",
@@ -961,6 +965,7 @@ def validate_data(data: dict) -> bool:
             return False
         if serialization != "GPB":
             return False
+
         return isinstance(
             stream_info.get("performanceMetrics", []),
             list,
@@ -971,13 +976,13 @@ def validate_data(data: dict) -> bool:
 # ---------------------------------------------------------------------------
 # Kafka configuration
 # ---------------------------------------------------------------------------
-
 def get_kafka_configs() -> None:
     global kafka_bootstrap_server
     global kafka_user
     global kafka_password
     global kafka_security_protocol
     global kafka_sasl_mechanism
+
     kafka_bootstrap_server = os.getenv(
         "KAFKA_BOOTSTRAP_SERVERS",
         "",
@@ -1042,56 +1047,70 @@ def get_kafka_configs() -> None:
 # ---------------------------------------------------------------------------
 # Kafka producer lifecycle
 # ---------------------------------------------------------------------------
+async def _start_kafka_locked() -> None:
+    """Start the producer. Caller must hold kafka_lock."""
+    global kafka_producer
+    if kafka_producer is not None:
+        return
+    get_kafka_configs()
+    producer_options = {
+        "bootstrap_servers": kafka_bootstrap_server,
+        "security_protocol": kafka_security_protocol,
+        "compression_type": "lz4",
+        "linger_ms": 20,
+        "max_batch_size": 131072,
+        "max_request_size": 10485760,
+        "acks": 1,
+        "retry_backoff_ms": 500,
+        "request_timeout_ms": 30000,
+        "metadata_max_age_ms": 300000,
+        "connections_max_idle_ms": 540000,
+        "enable_idempotence": False,
+    }
+    if kafka_security_protocol.startswith("SASL_"):
+        if not kafka_user or not kafka_password:
+            raise ValueError(
+                "KAFKA_USERNAME and KAFKA_PASSWORD are required for SASL Kafka"
+            )
+        producer_options.update({
+            "sasl_mechanism": kafka_sasl_mechanism,
+            "sasl_plain_username": kafka_user,
+            "sasl_plain_password": kafka_password,
+        })
+    producer = AIOKafkaProducer(**producer_options)
+    try:
+        await producer.start()
+        kafka_producer = producer
+        logger.info(
+            "[KAFKA] Producer started | PID=%s | Bootstrap=%s",
+            os.getpid(),
+            kafka_bootstrap_server,
+        )
+    except Exception:
+        try:
+            await producer.stop()
+        except Exception:
+            logger.exception("[KAFKA] Failed to stop producer after startup error")
+        raise
 
 async def start_kafka() -> None:
+    """Start one shared producer, safely when called by multiple workers."""
+    async with kafka_lock:
+        await _start_kafka_locked()
+
+async def _reset_kafka_producer(producer: Optional[AIOKafkaProducer]) -> None:
+    """Discard a failed producer only if it is still the shared instance."""
     global kafka_producer
-    async with kafka_start_lock:
-        if kafka_producer is not None:
+    if producer is None:
+        return
+    async with kafka_lock:
+        if kafka_producer is not producer:
             return
-        get_kafka_configs()
-        producer_options = {
-            "bootstrap_servers": kafka_bootstrap_server,
-            "security_protocol": kafka_security_protocol,
-            "compression_type": "lz4",
-            "linger_ms": 20,
-            "max_batch_size": 131072,
-            "max_request_size": 10485760,
-            "acks": 1,
-            "retry_backoff_ms": 500,
-            "request_timeout_ms": 30000,
-            "metadata_max_age_ms": 300000,
-            "connections_max_idle_ms": 540000,
-            "enable_idempotence": False,
-        }
-        if kafka_security_protocol.startswith("SASL_"):
-            if not kafka_user or not kafka_password:
-                raise ValueError(
-                    "KAFKA_USERNAME and KAFKA_PASSWORD "
-                    "are required for SASL Kafka"
-                )
-            producer_options.update({
-                "sasl_mechanism": kafka_sasl_mechanism,
-                "sasl_plain_username": kafka_user,
-                "sasl_plain_password": kafka_password,
-            })
-        producer = AIOKafkaProducer(**producer_options)
+        kafka_producer = None
         try:
-            await producer.start()
-            kafka_producer = producer
-            logger.info(
-                "Kafka producer started | PID=%s | Topic=%s",
-                os.getpid(),
-                PERF_KAFKA_TOPIC,
-            )
+            await producer.stop()
         except Exception:
-            try:
-                await producer.stop()
-            except Exception:
-                logger.exception(
-                    "Failed to close Kafka producer after startup failure"
-                )
-            kafka_producer = None
-            raise
+            logger.exception("[KAFKA] Failed to stop unhealthy producer")
 
 async def connect_kafka_with_retry() -> None:
     delay = float(os.getenv("KAFKA_RETRY_BASE", "1"))
@@ -1119,143 +1138,72 @@ async def connect_kafka_with_retry() -> None:
             await asyncio.sleep(delay)
             delay = min(delay * 2, cap)
 
-
 async def stop_kafka() -> None:
     global kafka_producer
-    if kafka_producer is None:
-        return
-    producer = kafka_producer
-    kafka_producer = None
-    try:
-        await producer.stop()
-        logger.info(
-            "Kafka producer stopped | PID=%s",
-            os.getpid(),
-        )
-    except Exception:
-        logger.exception("Error while stopping Kafka producer")
+    async with kafka_lock:
+        producer = kafka_producer
+        kafka_producer = None
 
+        if producer is None:
+            return
+        try:
+            await producer.stop()
+            logger.info("[KAFKA] Producer stopped | PID=%s", os.getpid())
+        except Exception:
+            logger.exception("[KAFKA] Producer shutdown failed")
+
+# ---------------------------------------------------------------------------
+# Raw Kafka packet publishing
+# ---------------------------------------------------------------------------
 async def write_packet(
     packet: bytes,
     connection_id: str,
     topic: Optional[str] = None,
 ) -> None:
-    global kafka_producer
-
+    """Publish one packet to Kafka."""
     if not isinstance(packet, bytes):
         raise TypeError("Kafka packet must be bytes")
-
     if not connection_id:
         raise ValueError("connection_id is required")
-
     topic = topic or PERF_KAFKA_TOPIC
-    message_key = connection_id.encode("utf-8")
+    await start_kafka()
+    producer = kafka_producer
+    if producer is None:
+        raise RuntimeError("Kafka producer unavailable")
+    try:
+        metadata = await producer.send_and_wait(
+            topic=topic,
+            key=connection_id.encode("utf-8"),
+            value=packet,
+        )
+        logger.info(
+            "[KAFKA][SUCCESS] ConnectionID=%s Topic=%s Partition=%s "
+            "Offset=%s Bytes=%s",
+            connection_id,
+            metadata.topic,
+            metadata.partition,
+            metadata.offset,
+            len(packet),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception(
+            "[KAFKA][FAILED] ConnectionID=%s Topic=%s",
+            connection_id,
+            topic,
+        )
+        await _reset_kafka_producer(producer)
+        raise
 
-    send_retries = int(os.getenv("KAFKA_SEND_RETRY_COUNT", "5"))
-    base_delay = float(os.getenv("KAFKA_SEND_RETRY_BASE", "0.5"))
-    cap_delay = float(os.getenv("KAFKA_SEND_RETRY_CAP", "10"))
-    delay = base_delay
-    send_start_time = time.time()
-    logger.info(
-        "[KAFKA][SEND_START] "
-        "ConnectionID=%s | Topic=%s | PacketSize=%d",
-        connection_id,
-        topic,
-        len(packet),
-    )
-    for attempt in range(1, send_retries + 1):
-        producer = kafka_producer
-        if producer is None:
-            try:
-                await start_kafka()
-                producer = kafka_producer
-            except Exception:
-                logger.exception(
-                    "[KAFKA][CONNECTION_FAILED] "
-                    "Attempt=%d/%d | ConnectionID=%s",
-                    attempt,
-                    send_retries,
-                    connection_id,
-                )
-        if producer is not None:
-            try:
-                publish_start = time.time()
-                metadata = await producer.send_and_wait(
-                    topic=topic,
-                    key=message_key,
-                    value=packet,
-                )
-                publish_duration = time.time() - publish_start
-                logger.info(
-                    "[KAFKA][SEND_SUCCESS] "
-                    "ConnectionID=%s | Topic=%s | "
-                    "Partition=%s | Offset=%s | "
-                    "PacketSize=%d | PublishDuration=%.3f seconds",
-                    connection_id,
-                    metadata.topic,
-                    metadata.partition,
-                    metadata.offset,
-                    len(packet),
-                    publish_duration,
-                )
-                logger.debug(
-                    "[KAFKA][SESSION_TIMING] "
-                    "ConnectionID=%s | TotalDuration=%.3f seconds",
-                    connection_id,
-                    time.time() - send_start_time,
-                )
-                return
-            except Exception:
-                logger.exception(
-                    "[KAFKA][SEND_FAILED] "
-                    "Attempt=%d/%d | Topic=%s | "
-                    "ConnectionID=%s",
-                    attempt,
-                    send_retries,
-                    topic,
-                    connection_id,
-                )
-                if kafka_producer is producer:
-                    try:
-                        await producer.stop()
-                    except Exception:
-                        logger.exception(
-                            "[KAFKA][STOP_FAILED] "
-                            "ConnectionID=%s",
-                            connection_id,
-                        )
-                    kafka_producer = None
-        if attempt < send_retries:
-            logger.warning(
-                "[KAFKA][RETRY] "
-                "ConnectionID=%s | Attempt=%d/%d | "
-                "NextRetryIn=%.2f seconds",
-                connection_id,
-                attempt,
-                send_retries,
-                delay,
-            )
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, cap_delay)
-    logger.error(
-        "[KAFKA][ALL_RETRIES_FAILED] "
-        "ConnectionID=%s | Topic=%s | "
-        "TotalDuration=%.3f seconds",
-        connection_id,
-        topic,
-        time.time() - send_start_time,
-    )
-    raise RuntimeError(
-        f"Kafka unavailable after {send_retries} "
-        f"send attempts for topic={topic}"
-    )
-
+# ---------------------------------------------------------------------------
+# Compatibility helpers
+# ---------------------------------------------------------------------------
 async def init_kafka() -> None:
     await start_kafka()
 
 async def close_kafka() -> None:
     await stop_kafka()
-
 
 async def async_kafka_send(
     data,
@@ -1277,19 +1225,25 @@ async def async_kafka_send(
         connection_id=connection_id,
     )
 
+# ---------------------------------------------------------------------------
+# Redis Kafka queue worker
+# ---------------------------------------------------------------------------
 async def process_redis_kafka_queue(db: ClientInfo) -> None:
+    """Send Redis queued packets; acknowledge only after Kafka succeeds."""
     while True:
         record = await db.claim_kafka_packet()
+
         if record is None:
             await asyncio.sleep(1)
             continue
         try:
             item = json.loads(record)
             packet = base64.b64decode(item["packet"])
+
             await write_packet(
-                packet,
-                item["connection_id"],
-                item["topic"],
+                packet=packet,
+                connection_id=item["connection_id"],
+                topic=item["topic"],
             )
             await db.acknowledge_kafka_packet(record)
         except asyncio.CancelledError:
@@ -1297,8 +1251,7 @@ async def process_redis_kafka_queue(db: ClientInfo) -> None:
             raise
         except Exception:
             logger.exception(
+                "[KAFKA_QUEUE] Publish failed; returning record to pending queue"
             )
             await db.requeue_kafka_packet(record)
             await asyncio.sleep(2)
-
-
