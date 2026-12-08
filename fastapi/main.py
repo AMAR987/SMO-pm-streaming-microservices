@@ -53,9 +53,14 @@ logger = logging.getLogger("hv-ves-fastapi")
 
 db = utils.ClientInfo()
 
+KAFKA_QUEUE_WORKERS = max(
+    1,
+    int(os.getenv("KAFKA_QUEUE_WORKERS", "2")),
+)
+
 redis_monitor_task: asyncio.Task | None = None
 kafka_monitor_task: asyncio.Task | None = None
-kafka_queue_task: asyncio.Task | None = None
+kafka_queue_tasks: list[asyncio.Task] = []
 
 app = FastAPI(
     title="HV-VES Ingestion",
@@ -123,7 +128,8 @@ async def startup_event():
 
     global redis_monitor_task
     global kafka_monitor_task
-    global kafka_queue_task
+    global kafka_queue_tasks
+
     logger.info("=" * 72)
     logger.info("[STARTUP] HV-VES ingestion service starting")
     logger.info("[STARTUP] Process ID: %s", os.getpid())
@@ -154,14 +160,23 @@ async def startup_event():
         name="kafka-monitor",
     )
 
-    kafka_queue_task = asyncio.create_task(
-        utils.process_redis_kafka_queue(db),
-        name="kafka-queue-worker",
+    kafka_queue_tasks.clear()
+
+    for worker_id in range(KAFKA_QUEUE_WORKERS):
+        task = asyncio.create_task(
+            utils.process_redis_kafka_queue(db),
+            name=f"kafka-queue-worker-{worker_id + 1}",
+        )
+        kafka_queue_tasks.append(task)
+
+    logger.info(
+        "[STARTUP] Started %d Kafka queue workers",
+        len(kafka_queue_tasks),
     )
 
     logger.info(
-        "[STARTUP] Redis monitor, Kafka monitor "
-        "and Kafka queue worker started"
+        "[STARTUP] Redis monitor, Kafka monitor, and %d queue workers started",
+        len(kafka_queue_tasks),
     )
 
     logger.info(
@@ -178,7 +193,7 @@ async def shutdown_event():
 
     global redis_monitor_task
     global kafka_monitor_task
-    global kafka_queue_task
+    global kafka_queue_tasks
 
     logger.info(
         "[SHUTDOWN] HV-VES ingestion service stopping"
@@ -187,7 +202,7 @@ async def shutdown_event():
     tasks = [
         redis_monitor_task,
         kafka_monitor_task,
-        kafka_queue_task,
+        *kafka_queue_tasks,
     ]
 
     active_tasks = [
@@ -207,7 +222,7 @@ async def shutdown_event():
 
     redis_monitor_task = None
     kafka_monitor_task = None
-    kafka_queue_task = None
+    kafka_queue_tasks.clear()
 
     await db.stop_redis_sync()
     await utils.stop_kafka()
@@ -654,27 +669,17 @@ async def websocket_endpoint(
         while True:
             packet = await websocket.receive_bytes()
 
-            packet_count += 1
-            packet_size = len(packet)
-            total_packet_bytes += packet_size
+            #packet_count += 1
+            #packet_size = len(packet)
+            #total_packet_bytes += packet_size
 
             await utils.write_packet(
                 packet=packet,
                 connection_id=connection_id,
             )
 
-            logger.info(
-                "[CLIENT][MESSAGE_PROCESSED] "
-                "ConnectionID=%s | "
-                "PacketNumber=%d | "
-                "PacketSize=%d bytes",
-                connection_id,
-                packet_count,
-                packet_size,
-            )
-
-    except WebSocketDisconnect as exc:
+    except WebSocketDisconnect:
         logger.info(
-        "[CLIENT][DISCONNECTED] ConnectionID=%s",
-        connection_id,
-    )
+            "[CLIENT][DISCONNECTED] ConnectionID=%s",
+            connection_id,
+        )
