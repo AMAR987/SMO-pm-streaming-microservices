@@ -2,24 +2,15 @@ import os
 import asyncio
 import json
 import base64
+import socket
 import logging
 from google.protobuf.json_format import MessageToDict
 from aiokafka.structs import TopicPartition, OffsetAndMetadata
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRebalanceListener
 from protobuf_py import Perf3gppFields_pb2
 from protobuf_py import VesEvent_pb2
-from aiokafka import (
-    AIOKafkaConsumer,
-    AIOKafkaProducer,
-)
-from aiokafka.errors import (
-    KafkaConnectionError,
-    KafkaTimeoutError,
-    KafkaUnavailableError,
-    NoBrokersAvailable,
-    MessageSizeTooLargeError,
-    KafkaError,
-)
-KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", os.getenv("KAFKA_BROKER", "10.1.3.85:29093"))
+from aiokafka.errors import (KafkaConnectionError, KafkaTimeoutError,KafkaUnavailableError, NoBrokersAvailable,MessageSizeTooLargeError,KafkaError,)
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", os.getenv("KAFKA_BROKER", "10.1.103.57:29092"))
 KAFKA_SECURITY_CONFIG = {
     "security_protocol": "SASL_PLAINTEXT",
     "sasl_mechanism": "PLAIN", 
@@ -31,9 +22,9 @@ OUTPUT_TOPIC = os.getenv("OUTPUT_TOPIC", "DECODED_PERF")
 
 CONSUMER_GROUP_ID = os.getenv("CONSUMER_GROUP_ID", "perf3gpp-decoder-group")
 
-CONSUMER_ID = "perf3gpp-consumer"
-PRODUCER_ID = "perf3gpp-producer"
-
+INSTANCE_ID = os.getenv("HOSTNAME", socket.gethostname())
+CONSUMER_ID = f"perf3gpp-consumer-{INSTANCE_ID}"
+PRODUCER_ID = f"perf3gpp-producer-{INSTANCE_ID}"
 SUPERVISOR_MONITOR_INTERVAL = 1
 
 INITIAL_RETRY_BACKOFF = 1
@@ -71,6 +62,20 @@ KAFKA_CONNECTION_ERRORS = (
     NoBrokersAvailable,
     KafkaTimeoutError,
 )
+class RebalanceLogger(ConsumerRebalanceListener):
+    async def on_partitions_revoked(self, revoked):
+        logger.info(
+            "Partitions revoked | consumer_id=%s | partitions=%s",
+            CONSUMER_ID,
+            sorted(tp.partition for tp in revoked),
+        )
+
+    async def on_partitions_assigned(self, assigned):
+        logger.info(
+            "Partitions assigned | consumer_id=%s | partitions=%s",
+            CONSUMER_ID,
+            sorted(tp.partition for tp in assigned),
+        )
 def validate_ves_event(ves_event):
 
     header = ves_event.commonEventHeader
@@ -300,6 +305,7 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
             client_id=CONSUMER_ID,
             **KAFKA_SECURITY_CONFIG,
         )
+        consumer.subscribe([INPUT_TOPIC], listener=RebalanceLogger())
         await consumer.start()
         logger.info(
             "Kafka consumer connected | consumer_id=%s | topic=%s",
@@ -420,7 +426,7 @@ async def kafka_producer_worker(memory_buffer,retry_queue,kafka_failure_event,co
                 item = unhandled_items[0]
                 try:
                     message_bytes = json.dumps(item["decoded_data"]).encode("utf-8")
-                    future = await producer.send(OUTPUT_TOPIC, message_bytes)
+                    future = await producer.send(OUTPUT_TOPIC, message_bytes,partition=item["partition"],)
                     pending.append((item, future))
                     unhandled_items.pop(0)
                 except MessageSizeTooLargeError as error:
