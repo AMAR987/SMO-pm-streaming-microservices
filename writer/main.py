@@ -1,5 +1,8 @@
 import asyncio
+import logging
 from collections import deque
+
+from confluent_kafka import KafkaError
 
 from config import WRITER_CONFIG
 from util import (
@@ -15,6 +18,12 @@ from util import (
     close_influx_resources,
 )
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+
+logger = logging.getLogger(__name__)
 
 class CommitState:
 
@@ -106,12 +115,12 @@ async def kafka_consumer(memory_buffer, ack_queue, commit_state, config):
                     commit_state.last_committed_next[key] = next_offset
                     commit_state.pending_acks.popleft()
 
-                    print(
-                        f"[N-WRITER] Acknowledged and committed "
-                        f"topic={ack['topic']} "
-                        f"partition={ack['partition']} "
-                        f"offset={ack['offset']}",
-                        flush=True,
+                    logger.info(
+                        "[N-WRITER] Acknowledged and committed "
+                        "topic=%s partition=%s offset=%s",
+                        ack["topic"],
+                        ack["partition"],
+                        ack["offset"],
                     )
 
                 except asyncio.CancelledError:
@@ -142,8 +151,8 @@ async def kafka_consumer(memory_buffer, ack_queue, commit_state, config):
 
                 if record.error():
                     handle_kafka_error(record.error())
+                    
                     continue
-
                 raw_value = record.value()
 
                 if raw_value is None:
@@ -161,10 +170,7 @@ async def kafka_consumer(memory_buffer, ack_queue, commit_state, config):
                     errors="replace"
                 )
 
-                print(
-                    f"[KAFKA] Raw message received: {raw_message!r}",
-                    flush=True
-                )
+                logger.info("[KAFKA] Raw message received: %r", raw_message)
 
                 try:
                     transformed_message = transform_kafka_message(raw_message)
@@ -177,11 +183,7 @@ async def kafka_consumer(memory_buffer, ack_queue, commit_state, config):
                     
 
 
-                print(
-                    "[TRANSFORMED]",
-                    transformed_message,
-                    flush=True
-                )
+                logger.info("[TRANSFORMED] %s", transformed_message)
 
                 message_data = {
                     "message": transformed_message,
@@ -190,13 +192,14 @@ async def kafka_consumer(memory_buffer, ack_queue, commit_state, config):
                     "offset": record.offset(),
                 }
 
-                print(
-                    f"[KAFKA] Received "
-                    f"topic={record.topic()} "
-                    f"partition={record.partition()} "
-                    f"offset={record.offset()}",
-                    flush=True,
+                logger.info(
+                    "[KAFKA] Received "
+                    "topic=%s partition=%s offset=%s",
+                    record.topic(),
+                    record.partition(),
+                    record.offset(),
                 )
+                
 
                 await memory_buffer.put(message_data)
 
@@ -239,10 +242,9 @@ async def influx_writer(memory_buffer, ack_queue, config):
                     config,
                 )
 
-                print(
-                    f"[INFLUX] Batch write succeeded: "
-                    f"{len(batch)} messages",
-                    flush=True,
+                logger.info(
+                    "[INFLUX] Batch write succeeded: %s messages",
+                    len(batch),
                 )
 
                 for item in batch:

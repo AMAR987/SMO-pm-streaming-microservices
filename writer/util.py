@@ -1,5 +1,6 @@
-
+import logging
 import asyncio
+
 import json
 from collections import defaultdict
 from influxdb_client import Point
@@ -11,6 +12,8 @@ from confluent_kafka import TopicPartition
 from influxdb_client.client.influxdb_client_async import (
     InfluxDBClientAsync,
 )
+
+logger = logging.getLogger(__name__)
 
 class MemoryBuffer:
     def __init__(self, maxsize=10000):
@@ -150,9 +153,9 @@ async def write_to_influx(write_api, messages, config):
             record=points,
         )
 
-        print(
-            f"[INFLUX] Successfully wrote {len(points)} points.",
-            flush=True,
+        logger.info(
+            "[INFLUX] Successfully wrote %s points.",
+            len(points),
         )
 
         return True
@@ -188,11 +191,11 @@ async def commit_kafka_message(consumer, message_data):
                     f"{partition.error}"
                 )
 
-        print(
-            f"[KAFKA] Committed next_offset={next_offset} "
-            f"topic={message_data['topic']} "
-            f"partition={message_data['partition']}",
-            flush=True,
+        logger.info(
+            "[KAFKA] Committed next_offset=%s topic=%s partition=%s",
+            next_offset,
+            message_data["topic"],
+            message_data["partition"],
         )
 
     except Exception as error:

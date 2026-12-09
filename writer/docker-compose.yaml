@@ -14,7 +14,7 @@ services:
       KAFKA_PASSWORD: "admin_secret"
 
       INFLUX_URL: "http://influxdb:8086"
-      INFLUX_TOKEN: "Rzl82wmK6f2v-nBBQ5ez6QHXMCbzi7w2QU5et1T3nQQSXdVuAJ4cBwjAiRU0kisiVemvQGRiKDgDExjl2dhRvg=="
+      INFLUX_TOKEN: "hweOxMUtZkvvt5znKiS9vvODADVJtNKTXScbYG0mIHmqQZepctNIKAn-9Sps7pYwbkXhRbpVzirWRYH2xQscpA=="
       INFLUX_ORG: "org"
       INFLUX_BUCKET: "streaming_pm_bucket"
 
