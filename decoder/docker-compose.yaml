@@ -8,3 +8,4 @@ services:
       - INPUT_TOPIC=HV_VES_PERF3GPP
       - OUTPUT_TOPIC=DECODED_PERF
       - CONSUMER_GROUP_ID=perf3gpp-decoder-group
+      - PROCESS_POOL_WORKERS= "2"

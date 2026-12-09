@@ -30,7 +30,7 @@ SUPERVISOR_MONITOR_INTERVAL = 1
 INITIAL_RETRY_BACKOFF = 1
 MAX_RETRY_BACKOFF = 30
 
-PROCESS_POOL_WORKERS = 4
+PROCESS_POOL_WORKERS = int(os.getenv("PROCESS_POOL_WORKERS", "4"))
 BUFFER_MAX_SIZE = 5000
 
 CONSUMER_POLL_TIMEOUT_MS = 1000
@@ -40,7 +40,7 @@ FAILED_DECODE_FILE = "failed_decode_messages.jsonl"
 FAILED_DECODE_BATCH_SIZE = 100
 FAILED_DECODE_FLUSH_INTERVAL = 1.0
 
-PRODUCER_LINGER_MS = 50
+PRODUCER_LINGER_MS = 60
 PRODUCER_MAX_BATCH_SIZE = 131072
 PRODUCER_MAX_REQUEST_SIZE = 10485760
 PRODUCER_REQUEST_TIMEOUT_MS = 30000
@@ -303,6 +303,8 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
             enable_auto_commit=False,
             auto_offset_reset="earliest",
             client_id=CONSUMER_ID,
+            fetch_min_bytes=32768,
+            fetch_max_wait_ms=100, 
             **KAFKA_SECURITY_CONFIG,
         )
         consumer.subscribe([INPUT_TOPIC], listener=RebalanceLogger())
@@ -319,19 +321,7 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
                 max_records=CONSUMER_MAX_POLL_RECORDS,
             )
             for topic_partition, messages in records.items():
-                logger.info(
-                    "Kafka batch received | topic=%s | partition_id=%s | message_count=%s",
-                    topic_partition.topic,
-                    topic_partition.partition,
-                    len(messages),
-                )
                 for message in messages:
-                    logger.info(
-                        "Consuming Kafka message | topic=%s | partition_id=%s | offset=%s",
-                        message.topic,
-                        message.partition,
-                        message.offset,
-                    )
                     try:
                         decoded_data = await loop.run_in_executor(
                             process_pool,
@@ -353,25 +343,29 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
                             error,
                         )
                         continue
+            latest_offsets = {}
             while not commit_queue.empty():
                 topic, partition, offset = await commit_queue.get()
-
                 try:
-                    await consumer.commit({
-                        TopicPartition(topic, partition):
-                            OffsetAndMetadata(offset + 1, "")
-                    })
+                    tp = TopicPartition(topic, partition)
+                    if tp not in latest_offsets or offset > latest_offsets[tp]:
+                        latest_offsets[tp] = offset
+                finally:
+                    commit_queue.task_done()
 
+            if latest_offsets:
+                await consumer.commit({
+                    tp: OffsetAndMetadata(offset + 1, "")
+                    for tp, offset in latest_offsets.items()
+                })
+                for tp, offset in latest_offsets.items():
                     logger.info(
                         "Kafka offset committed | topic=%s | "
                         "partition=%s | committed_offset=%s",
-                        topic,
-                        partition,
+                        tp.topic,
+                        tp.partition,
                         offset + 1,
                     )
-
-                finally:
-                    commit_queue.task_done()
 
     except asyncio.CancelledError:
         raise
@@ -525,15 +519,6 @@ async def kafka_producer_worker(memory_buffer,retry_queue,kafka_failure_event,co
                     produced_count += 1
                     last_metadata = result
                 memory_buffer.task_done()
-
-            if produced_count > 0 and last_metadata is not None:
-                logger.info(
-                    "Batch produced | count=%s | topic=%s | partition=%s | last_offset=%s",
-                    produced_count,
-                    last_metadata.topic,
-                    last_metadata.partition,
-                    last_metadata.offset,
-                )
 
             if connection_error is not None:
                 logger.error(
