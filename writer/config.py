@@ -21,7 +21,7 @@ WRITER_CONFIG = {
 
 
     "url": os.getenv("INFLUX_URL", "http://influxdb:8086"),
-    "token": os.getenv("INFLUX_TOKEN", "Rzl82wmK6f2v-nBBQ5ez6QHXMCbzi7w2QU5et1T3nQQSXdVuAJ4cBwjAiRU0kisiVemvQGRiKDgDExjl2dhRvg=="),
+    "token": os.getenv("INFLUX_TOKEN", "ym6sR-YQo8w1uGkNiAHAPbyMAlud5-4exgNBbRmmHoKIeonJQEphHqfrihqc-9QvX7LgTQXOckelop47B1Rx7A=="),
     "org": os.getenv("INFLUX_ORG", "org"),
     "bucket": os.getenv("INFLUX_BUCKET", "streaming_pm_bucket"),
 
