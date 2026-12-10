@@ -2,7 +2,7 @@ import asyncio
 import logging
 from collections import deque
 
-from confluent_kafka import KafkaError
+from confluent_kafka import TopicPartition
 
 from config import WRITER_CONFIG
 from util import (
@@ -13,7 +13,7 @@ from util import (
     initialize_influx_client,
     initialize_write_api,
     write_to_influx,
-    commit_kafka_message,
+    commit_kafka_offsets,
     close_kafka_consumer,
     close_influx_resources,
 )
@@ -96,8 +96,10 @@ async def kafka_consumer(memory_buffer, ack_queue, commit_state, config):
 
             await collect_pending_acks(ack_queue, commit_state)
 
-            if commit_state.pending_acks:
-                ack = commit_state.pending_acks[0]
+            pending_snapshot = list(commit_state.pending_acks)
+            offsets_by_partition = {}
+
+            for ack in pending_snapshot:
                 key = (ack["topic"], ack["partition"])
                 next_offset = ack["offset"] + 1
 
@@ -106,40 +108,49 @@ async def kafka_consumer(memory_buffer, ack_queue, commit_state, config):
                 )
 
                 if next_offset <= last_committed:
-                    commit_state.pending_acks.popleft()
+                   
                     continue
 
-                try:
-                    await commit_kafka_message(consumer, ack)
+                current = offsets_by_partition.get(key, -1)
 
-                    commit_state.last_committed_next[key] = next_offset
-                    commit_state.pending_acks.popleft()
+                if next_offset > current:
+
+                    offsets_by_partition[key] = next_offset
+
+            offsets_to_commit = [
+                TopicPartition(topic, partition, next_offset)
+                for (topic, partition), next_offset
+                in offsets_by_partition.items()
+            ]
+
+            try:
+                if offsets_to_commit:
+                    await commit_kafka_offsets(consumer, offsets_to_commit)
+
+                    for key, next_offset in offsets_by_partition.items():
+                        commit_state.last_committed_next[key] = next_offset
 
                     logger.info(
-                        "[N-WRITER] Acknowledged and committed "
-                        "topic=%s partition=%s offset=%s",
-                        ack["topic"],
-                        ack["partition"],
-                        ack["offset"],
+                        "[N-WRITER] Grouped Kafka commit succeeded: %s partitions, %s acknowledgements",
+                        len(offsets_to_commit),
+                        len(pending_snapshot),
                     )
 
-                except asyncio.CancelledError:
-                    raise
+                for _ in pending_snapshot:
+                    commit_state.pending_acks.popleft()
 
-                except Exception as error:
-                    print(
-                        f"[KAFKA] Commit failed for "
-                        f"topic={ack['topic']} "
-                        f"partition={ack['partition']} "
-                        f"offset={ack['offset']}: {error}. "
-                        f"Retrying commit.",
-                        flush=True,
-                    )
-                    await asyncio.sleep(
-                        config.get("retry_delay", 5)
-                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                print(
+                    f"[KAFKA] Grouped commit failed: {error}. "
+                    "Keeping acknowledgements for retry.",
+                    flush=True,
+                )
+                await asyncio.sleep(config.get("retry_delay", 5))
 
                 continue
+
 
             try:
                 record = await consumer.poll(
