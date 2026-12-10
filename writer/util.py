@@ -165,18 +165,11 @@ async def write_to_influx(write_api, messages, config):
         return False
 
 
-async def commit_kafka_message(consumer, message_data):
-    try:
-        next_offset = message_data["offset"] + 1
 
+async def commit_kafka_offsets(consumer, offsets):
+    try:
         result = await consumer.commit(
-            offsets=[
-                TopicPartition(
-                    message_data["topic"],
-                    message_data["partition"],
-                    next_offset,
-                )
-            ],
+            offsets=offsets,
             asynchronous=False,
         )
 
@@ -191,17 +184,16 @@ async def commit_kafka_message(consumer, message_data):
                     f"{partition.error}"
                 )
 
-        logger.info(
-            "[KAFKA] Committed next_offset=%s topic=%s partition=%s",
-            next_offset,
-            message_data["topic"],
-            message_data["partition"],
+        logger.debug(
+            "[KAFKA] Grouped commit succeeded for %s partitions",
+            len(offsets),
         )
 
     except Exception as error:
         raise RuntimeError(
-            f"Kafka commit failed: {error}"
+            f"Kafka grouped commit failed: {error}"
         ) from error
+
 
 
 async def close_kafka_consumer(consumer):
