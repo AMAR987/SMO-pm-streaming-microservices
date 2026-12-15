@@ -4,6 +4,7 @@ import json
 import base64
 import socket
 import logging
+from collections import defaultdict, deque
 from google.protobuf.json_format import MessageToDict
 from aiokafka.structs import TopicPartition, OffsetAndMetadata
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRebalanceListener
@@ -31,6 +32,7 @@ INITIAL_RETRY_BACKOFF = 1
 MAX_RETRY_BACKOFF = 30
 
 PROCESS_POOL_WORKERS = int(os.getenv("PROCESS_POOL_WORKERS", "4"))
+DECODE_CHUNK_SIZE = int(os.getenv("DECODE_CHUNK_SIZE", "50"))
 BUFFER_MAX_SIZE = 5000
 
 CONSUMER_POLL_TIMEOUT_MS = 1000
@@ -63,12 +65,30 @@ KAFKA_CONNECTION_ERRORS = (
     KafkaTimeoutError,
 )
 class RebalanceLogger(ConsumerRebalanceListener):
+    def __init__(self, consumer=None, commit_fn=None, cleanup_fn=None):
+        self._consumer = consumer
+        self._commit_fn = commit_fn
+        self._cleanup_fn = cleanup_fn
+
     async def on_partitions_revoked(self, revoked):
         logger.info(
             "Partitions revoked | consumer_id=%s | partitions=%s",
             CONSUMER_ID,
             sorted(tp.partition for tp in revoked),
         )
+        if not revoked:
+            return
+        revoked_tps = set(revoked)
+        if self._commit_fn is not None:
+            try:
+                await self._commit_fn(revoked_tps)
+            except Exception as error:
+                logger.warning(
+                    "Failed to commit offsets on partition revoke | error=%s",
+                    error,
+                )
+        if self._cleanup_fn is not None:
+            self._cleanup_fn(revoked_tps)
 
     async def on_partitions_assigned(self, assigned):
         logger.info(
@@ -253,6 +273,25 @@ def decode_perf(encoded_data):
         raise RuntimeError(
             f"PERF3GPP decode failed: {error}"
         ) from error
+
+
+def decode_perf_chunk(payloads, chunk_index=None, total_chunks=None):
+    """Decode a chunk of raw payloads in a worker process without failing the whole chunk."""
+    if chunk_index is not None and total_chunks is not None:
+        logger.info(
+            "Decoding chunk in process pool | chunk=%s/%s | pid=%s | size=%s",
+            chunk_index,
+            total_chunks,
+            os.getpid(),
+            len(payloads),
+        )
+    results = []
+    for payload in payloads:
+        try:
+            results.append((decode_perf(payload), None))
+        except Exception as error:
+            results.append((None, str(error)))
+    return results
 async def check_kafka_health():
     logger.info("Checking Kafka connection")
     retry_backoff = (INITIAL_RETRY_BACKOFF)
@@ -295,6 +334,61 @@ async def check_kafka_health():
 async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,commit_queue,):
     logger.info("Kafka Consumer Worker started")
     consumer = None
+    pending_offsets = defaultdict(deque)
+    acked_offsets = defaultdict(set)
+
+    def drain_commit_queue():
+        while not commit_queue.empty():
+            topic, partition, offset = commit_queue.get_nowait()
+            try:
+                tp = TopicPartition(topic, partition)
+                acked_offsets[tp].add(offset)
+            finally:
+                commit_queue.task_done()
+
+    async def commit_contiguous_offsets(target_partitions=None):
+        drain_commit_queue()
+        offsets_to_commit = {}
+        committed_counts = {}
+        tps = list(pending_offsets.keys()) if target_partitions is None else [
+            tp for tp in target_partitions if tp in pending_offsets
+        ]
+        for tp in tps:
+            pending = pending_offsets[tp]
+            acked = acked_offsets.get(tp)
+            if not acked:
+                continue
+            highest_contiguous = None
+            committed_count = 0
+            while pending and pending[0] in acked:
+                highest_contiguous = pending.popleft()
+                acked.remove(highest_contiguous)
+                committed_count += 1
+            if not pending:
+                pending_offsets.pop(tp, None)
+            if not acked:
+                acked_offsets.pop(tp, None)
+            if highest_contiguous is not None:
+                offsets_to_commit[tp] = OffsetAndMetadata(highest_contiguous + 1, "")
+                committed_counts[tp] = committed_count
+
+        if offsets_to_commit and consumer is not None:
+            await consumer.commit(offsets_to_commit)
+            for tp, meta in offsets_to_commit.items():
+                logger.info(
+                    "Kafka offset committed | topic=%s | "
+                    "partition=%s | committed_offset=%s | batch_count=%s",
+                    tp.topic,
+                    tp.partition,
+                    meta.offset,
+                    committed_counts[tp],
+                )
+
+    def cleanup_revoked_partitions(revoked_tps):
+        for tp in revoked_tps:
+            pending_offsets.pop(tp, None)
+            acked_offsets.pop(tp, None)
+
     try:
         consumer = AIOKafkaConsumer(
             INPUT_TOPIC,
@@ -307,7 +401,14 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
             fetch_max_wait_ms=100, 
             **KAFKA_SECURITY_CONFIG,
         )
-        consumer.subscribe([INPUT_TOPIC], listener=RebalanceLogger())
+        consumer.subscribe(
+            [INPUT_TOPIC],
+            listener=RebalanceLogger(
+                consumer=consumer,
+                commit_fn=commit_contiguous_offsets,
+                cleanup_fn=cleanup_revoked_partitions,
+            ),
+        )
         await consumer.start()
         logger.info(
             "Kafka consumer connected | consumer_id=%s | topic=%s",
@@ -320,21 +421,41 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
                 timeout_ms=CONSUMER_POLL_TIMEOUT_MS,
                 max_records=CONSUMER_MAX_POLL_RECORDS,
             )
-            for topic_partition, messages in records.items():
-                for message in messages:
-                    try:
-                        decoded_data = await loop.run_in_executor(
-                            process_pool,
-                            decode_perf,
-                            message.value,
-                        )
-                        await memory_buffer.put({
-                            "decoded_data": decoded_data,
-                            "topic": message.topic,
-                            "partition": message.partition,
-                            "offset": message.offset,
-                        })
-                    except Exception as error:
+            all_messages = [
+                message
+                for messages in records.values()
+                for message in messages
+            ]
+            if all_messages:
+                chunks = [
+                    all_messages[i : i + DECODE_CHUNK_SIZE]
+                    for i in range(0, len(all_messages), DECODE_CHUNK_SIZE)
+                ]
+                total_chunks = len(chunks)
+                logger.info(
+                    "Dispatching decode batch | total_messages=%s | total_chunks=%s | chunk_size=%s",
+                    len(all_messages),
+                    total_chunks,
+                    DECODE_CHUNK_SIZE,
+                )
+                chunk_tasks = [
+                    loop.run_in_executor(
+                        process_pool,
+                        decode_perf_chunk,
+                        [msg.value for msg in chunk],
+                        chunk_index,
+                        total_chunks,
+                    )
+                    for chunk_index, chunk in enumerate(chunks, start=1)
+                ]
+                chunk_results = await asyncio.gather(*chunk_tasks)
+                decoded_results = (
+                    item
+                    for chunk in chunk_results
+                    for item in chunk
+                )
+                for message, (decoded_data, error) in zip(all_messages, decoded_results):
+                    if error is not None:
                         logger.error(
                             "Message processing failed | topic=%s | partition_id=%s | offset=%s | error=%s",
                             message.topic,
@@ -343,29 +464,20 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
                             error,
                         )
                         continue
-            latest_offsets = {}
-            while not commit_queue.empty():
-                topic, partition, offset = await commit_queue.get()
-                try:
-                    tp = TopicPartition(topic, partition)
-                    if tp not in latest_offsets or offset > latest_offsets[tp]:
-                        latest_offsets[tp] = offset
-                finally:
-                    commit_queue.task_done()
-
-            if latest_offsets:
-                await consumer.commit({
-                    tp: OffsetAndMetadata(offset + 1, "")
-                    for tp, offset in latest_offsets.items()
-                })
-                for tp, offset in latest_offsets.items():
-                    logger.info(
-                        "Kafka offset committed | topic=%s | "
-                        "partition=%s | committed_offset=%s",
-                        tp.topic,
-                        tp.partition,
-                        offset + 1,
-                    )
+                    tp = TopicPartition(message.topic, message.partition)
+                    pending_offsets[tp].append(message.offset)
+                    try:
+                        await memory_buffer.put({
+                            "decoded_data": decoded_data,
+                            "topic": message.topic,
+                            "partition": message.partition,
+                            "offset": message.offset,
+                        })
+                    except BaseException:
+                        if pending_offsets[tp] and pending_offsets[tp][-1] == message.offset:
+                            pending_offsets[tp].pop()
+                        raise
+            await commit_contiguous_offsets()
 
     except asyncio.CancelledError:
         raise
@@ -376,6 +488,10 @@ async def kafka_consumer_worker(process_pool,memory_buffer,kafka_failure_event,c
 
     finally:
         if consumer is not None:
+            try:
+                await commit_contiguous_offsets()
+            except Exception as error:
+                logger.warning("Final offset commit failed | error=%s", error)
             try:
                 await consumer.stop()
             except Exception as error:
@@ -468,6 +584,21 @@ async def kafka_producer_worker(memory_buffer,retry_queue,kafka_failure_event,co
                                 ))
                             memory_buffer.task_done()
                     raise
+                except Exception as error:
+                    logger.error(
+                        "Producer send error | partition=%s | offset=%s | error=%s",
+                        item.get("partition"),
+                        item.get("offset"),
+                        error,
+                    )
+                    await retry_queue.put({
+                        "message": item,
+                        "error": str(error),
+                        "error_type": "producer_error",
+                        "retry_count": 0,
+                    })
+                    unhandled_items.pop(0)
+                    memory_buffer.task_done()
 
             if not pending:
                 continue
@@ -620,33 +751,87 @@ async def kafka_retry_worker(retry_queue, commit_queue):
                 "Retry batch collected | size=%s",
                 len(batch),
             )
+            pending = []
             for retry_item in batch:
-
                 failed_message = retry_item["message"]
+                try:
+                    payload = json.dumps(
+                        failed_message["decoded_data"]
+                    ).encode("utf-8")
+                    future = await producer.send(
+                        OUTPUT_TOPIC,
+                        payload,
+                        partition=failed_message["partition"],
+                    )
+                    pending.append((retry_item, future))
+                except MessageSizeTooLargeError as error:
+                    logger.error(
+                        "Retry message too large | partition=%s | offset=%s | error=%s",
+                        failed_message.get("partition"),
+                        failed_message.get("offset"),
+                        error,
+                    )
+                    retry_queue.task_done()
+                except Exception as error:
+                    logger.warning(
+                        "Retry send enqueue failed | partition=%s | offset=%s | error=%s",
+                        failed_message.get("partition"),
+                        failed_message.get("offset"),
+                        error,
+                    )
+                    await retry_queue.put({
+                        **retry_item,
+                        "error": str(error),
+                        "retry_count": retry_item.get("retry_count", 0) + 1,
+                    })
+                    retry_queue.task_done()
 
-                payload = json.dumps(
-                    failed_message["decoded_data"]
-                ).encode("utf-8")
-
-                metadata = await producer.send_and_wait(
-                    OUTPUT_TOPIC,
-                    payload,
+            if pending:
+                results = await asyncio.gather(
+                    *(future for _, future in pending),
+                    return_exceptions=True,
                 )
-                await commit_queue.put((
-                    failed_message["topic"],
-                    failed_message["partition"],
-                    failed_message["offset"],
-                ))
-                logger.info(
-                    "Retry message produced | "
-                    "topic=%s | "
-                    "partition=%s | "
-                    "offset=%s",
-                    metadata.topic,
-                    metadata.partition,
-                    metadata.offset,
-                )
-                retry_queue.task_done()
+                had_failure = False
+                for (retry_item, _), result in zip(pending, results):
+                    failed_message = retry_item["message"]
+                    if isinstance(result, MessageSizeTooLargeError):
+                        logger.error(
+                            "Retry message too large | partition=%s | offset=%s | error=%s",
+                            failed_message.get("partition"),
+                            failed_message.get("offset"),
+                            result,
+                        )
+                    elif isinstance(result, Exception):
+                        had_failure = True
+                        logger.warning(
+                            "Retry message send failed | partition=%s | offset=%s | error=%s",
+                            failed_message.get("partition"),
+                            failed_message.get("offset"),
+                            result,
+                        )
+                        await retry_queue.put({
+                            **retry_item,
+                            "error": str(result),
+                            "retry_count": retry_item.get("retry_count", 0) + 1,
+                        })
+                    else:
+                        await commit_queue.put((
+                            failed_message["topic"],
+                            failed_message["partition"],
+                            failed_message["offset"],
+                        ))
+                        logger.info(
+                            "Retry message produced | "
+                            "topic=%s | "
+                            "partition=%s | "
+                            "offset=%s",
+                            result.topic,
+                            result.partition,
+                            result.offset,
+                        )
+                    retry_queue.task_done()
+                if had_failure:
+                    await asyncio.sleep(PRODUCER_RETRY_DELAY)
             batch.clear()
     finally:
         await producer.flush()
@@ -761,16 +946,17 @@ async def supervisor(process_pool,memory_buffer,retry_queue,kafka_failure_event,
     restart_delay = 0.01
     try:
         await check_kafka_health()
-        workers = start_workers(
+        worker_list = start_workers(
             process_pool,
             memory_buffer,
             retry_queue,
             kafka_failure_event,
             commit_queue,
         )
+        workers = {task.get_name(): task for task in worker_list}
         while True:
             done, _ = await asyncio.wait(
-                workers,
+                workers.values(),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for finished_task in done:
@@ -845,5 +1031,5 @@ async def supervisor(process_pool,memory_buffer,retry_queue,kafka_failure_event,
         logger.info("Supervisor cancelled")
         raise
     finally:
-        await stop_workers(workers)
+        await stop_workers(list(workers.values()))
         logger.info("Supervisor stopped")
