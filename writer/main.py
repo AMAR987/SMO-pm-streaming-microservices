@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections import deque
+from logging import config
 
 from confluent_kafka import TopicPartition
 
@@ -43,19 +44,30 @@ async def collect_pending_acks(ack_queue, commit_state):
         ack_queue.task_done()
 
 
-async def get_message_batch(memory_buffer, batch_size):
+async def get_message_batch(memory_buffer, batch_size, wait_ms=50):
     batch = [await memory_buffer.get()]
 
+    deadline = asyncio.get_running_loop().time() + (
+        wait_ms / 1000
+    )
+
     while len(batch) < batch_size:
+        remaining = deadline - asyncio.get_running_loop().time()
+
+        if remaining <= 0:
+            break
+
         try:
-            message_data = memory_buffer.queue.get_nowait()
-        except asyncio.QueueEmpty:
+            message_data = await asyncio.wait_for(
+                memory_buffer.get(),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
             break
 
         batch.append(message_data)
 
     return batch
-
 
 async def write_batch_with_retry(write_api, batch, config):
     messages = [item["message"] for item in batch]
@@ -152,67 +164,91 @@ async def kafka_consumer(memory_buffer, ack_queue, commit_state, config):
                 continue
 
 
+            
             try:
-                record = await consumer.poll(
-                    timeout=config.get("poll_timeout", 1.0)
+                records = await consumer.consume(
+                    num_messages=config.get("kafka_batch_size", 50),
+                    timeout=config.get("poll_timeout", 1.0),
                 )
 
-                if record is None:
+                if not records:
                     continue
 
-                if record.error():
-                    handle_kafka_error(record.error())
-                    
-                    continue
-                raw_value = record.value()
+                chunk_size = config.get("kafka_chunk_size", 50)
 
-                if raw_value is None:
-                    print(
-                        f"[KAFKA] Received null message; skipping "
-                        f"topic={record.topic()} "
-                        f"partition={record.partition()} "
-                        f"offset={record.offset()}",
-                        flush=True,
-                    )
-                    continue
-
-                raw_message = raw_value.decode(
-                    "utf-8",
-                    errors="replace"
-                )
-
-                logger.info("[KAFKA] Raw message received: %r", raw_message)
-
-                try:
-                    transformed_message = transform_kafka_message(raw_message)
-                except (ValueError, KeyError, TypeError) as error:
-                    print(
-                        f"[TRANSFORM] Invalid Kafka message: {error}",
-                        flush=True
-                    )
-                    continue
-                    
-
-
-                logger.info("[TRANSFORMED] %s", transformed_message)
-
-                message_data = {
-                    "message": transformed_message,
-                    "topic": record.topic(),
-                    "partition": record.partition(),
-                    "offset": record.offset(),
-                }
+                total_messages = len(records)
+                total_chunks = (
+                    total_messages + chunk_size - 1
+                ) // chunk_size
 
                 logger.info(
-                    "[KAFKA] Received "
-                    "topic=%s partition=%s offset=%s",
-                    record.topic(),
-                    record.partition(),
-                    record.offset(),
+                    "[KAFKA] Dispatching batch | total_messages=%s | "
+                    "total_chunks=%s | chunk_size=%s",
+                    total_messages,
+                    total_chunks,
+                    chunk_size,
                 )
-                
 
-                await memory_buffer.put(message_data)
+                for record in records:
+
+                    if record.error():
+                        handle_kafka_error(record.error())
+                        continue
+
+                    raw_value = record.value()
+
+                    if raw_value is None:
+                        print(
+                            f"[KAFKA] Received null message; skipping "
+                            f"topic={record.topic()} "
+                            f"partition={record.partition()} "
+                            f"offset={record.offset()}",
+                            flush=True,
+                        )
+                        continue
+
+                    raw_message = raw_value.decode(
+                        "utf-8",
+                        errors="replace"
+                    )
+
+                    logger.debug(
+                        "[KAFKA] Raw message received: %r",
+                        raw_message
+                    )
+
+                    try:
+                        transformed_message = transform_kafka_message(
+                            raw_message
+                        )
+                    except (ValueError, KeyError, TypeError) as error:
+                        print(
+                            f"[TRANSFORM] Invalid Kafka message: {error}",
+                            flush=True
+                        )
+                        continue
+
+                    logger.debug(
+                        "[TRANSFORMED] %s",
+                        transformed_message
+                    )
+
+                    message_data = {
+                        "message": transformed_message,
+                        "topic": record.topic(),
+                        "partition": record.partition(),
+                        "offset": record.offset(),
+                    }
+
+                    logger.info(
+                        "[KAFKA] Received "
+                        "topic=%s partition=%s offset=%s",
+                        record.topic(),
+                        record.partition(),
+                        record.offset(),
+                    )
+
+                    await memory_buffer.put(message_data)
 
             except asyncio.CancelledError:
                 raise
@@ -243,6 +279,7 @@ async def influx_writer(memory_buffer, ack_queue, config):
             batch = await get_message_batch(
                 memory_buffer,
                 batch_size,
+                config.get("batch_wait_ms", 50),
             )
 
 
