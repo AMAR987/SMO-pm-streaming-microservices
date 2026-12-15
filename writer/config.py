@@ -27,10 +27,14 @@ WRITER_CONFIG = {
 
 
     "buffer_size": 10000,
+    "kafka_batch_size": 50,
+    "kafka_chunk_size": 50,
     "poll_timeout": 1.0,
     "retry_delay": 5,
     "restart_delay": 5,
     "batch_size": 1000,
+    "batch_wait_ms": 50,
+
     "flush_interval": 1000,
     "retry_interval": 5000,
     "max_retries": 5,

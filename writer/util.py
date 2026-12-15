@@ -57,7 +57,6 @@ def transform_kafka_message(message):
 
     return {
         "sourcename": message["sourcename"],
-        "streamId": message["streamId"],
         "metrics": transformed_metrics
     }
 
