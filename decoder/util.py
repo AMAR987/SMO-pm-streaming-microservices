@@ -276,7 +276,6 @@ def decode_perf(encoded_data):
 
 
 def decode_perf_chunk(payloads, chunk_index=None, total_chunks=None):
-    """Decode a chunk of raw payloads in a worker process without failing the whole chunk."""
     if chunk_index is not None and total_chunks is not None:
         logger.info(
             "Decoding chunk in process pool | chunk=%s/%s | pid=%s | size=%s",
